@@ -1,0 +1,11 @@
+# PREFER_IPV4_STACK=true selects IPv4 for HTTP.
+# Restart to apply; scope and remaining work: docs/issue-1513-plugin-ipv4-implementation.md
+[[instances]]
+agent_host_tag = "ident"
+
+[[instances.addresses]]
+# example: https://192.168.1.1
+url = ""
+username = ""
+password = ""
+timeout = ""

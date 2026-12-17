@@ -1,0 +1,15 @@
+.idea
+.DS_Store
+.vscode
+/categraf*
+*.log
+/vendor
+docker/conf
+docker/categraf
+/build
+/meta
+/nohup.out
+/embedded
+/.release/
+
+conf_local/
