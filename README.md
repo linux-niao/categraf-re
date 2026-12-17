@@ -1,6 +1,6 @@
 # Categraf 增强版
 
-基于 [Categraf](https://github.com/n9e/categraf) 0.5.26 进行二次开发，增加机器身份识别、Agent Credential、gRPC 双向流以及 N9E 远程配置主动接收能力。
+基于 [Categraf](https://github.com/n9e/categraf) 0.5.26 进行二次开发(大部分用GPT)，增加机器身份识别、Agent Credential、gRPC 双向流以及 N9E 远程配置主动接收能力。
 
 > 本仓库与 N9E、FE 分开维护。上游原版变更与本项目自定义修改分别见 [CHANGELOG-UPSTREAM.md](CHANGELOG-UPSTREAM.md) 和 [CHANGELOG.md](CHANGELOG.md)。
 
