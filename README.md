@@ -1,122 +1,72 @@
-<p align="center">
-  <a href="https://github.com/flashcatcloud/categraf">
-    <img src="doc/categraf.png" alt="categraf - one-stop telemetry collector" width="240" /></a>
-</p>
+# Categraf 增强版
 
+基于 [Categraf](https://github.com/n9e/categraf) 0.5.26 进行二次开发，增加机器身份识别、Agent Credential、gRPC 双向流以及 N9E 远程配置主动接收能力。
 
-<p align="center">
-  <img src="https://img.shields.io/github/v/release/flashcatcloud/categraf"/>
-  <img src="https://img.shields.io/docker/pulls/flashcatcloud/categraf"/>
-  <img src="https://img.shields.io/github/stars/flashcatcloud/categraf"/>
-  <img src="https://img.shields.io/github/forks/flashcatcloud/categraf"/><br/>
-  <img src="https://img.shields.io/github/contributors-anon/flashcatcloud/categraf"/>
-  <img src="https://img.shields.io/badge/license-MIT-blue"/>
-  <a href="https://flashcat.cloud/"> <img src="https://img.shields.io/badge/Powered%20By-Flashcat-blueviolet"/> </a>
-</p>
+> 本仓库与 N9E、FE 分开维护。上游原版变更与本项目自定义修改分别见 [CHANGELOG-UPSTREAM.md](CHANGELOG-UPSTREAM.md) 和 [CHANGELOG.md](CHANGELOG.md)。
 
-Categraf 是一款 All-in-One 的数据采集器，支持指标、日志采集；支持物理机、虚拟机、交换机、容器、K8s、多种中间件/数据库的数据采集，支持混合云架构、云原生架构、多云架构。同时，Categraf 期望不止提供采集能力，还附带提供仪表盘和告警规则，力求开箱即用。
+## 核心能力
 
-[加入微信群](https://download.flashcat.cloud/ulric/wechat17-1.jpg)。如果二维码已过期，可以加我微信 picobyte 拉群，备注：“categraf 加群”。
+### Machine Identity
 
-## 特点
+- 支持 Linux、Windows、macOS 机器 UUID 获取。
+- 规范化机器 UUID 并生成 Machine Fingerprint。
+- 生成稳定 Agent ID，并将身份数据保存在 `conf/.n9e-agent/identity.json`。
+- 支持同一机器重装后的身份恢复及指纹冲突检测。
 
-- 内置支持近百种采集插件，同时支持采集指标和日志，减少 agent 部署数量，降低维护成本
-- 采用 PUSH 方式推送数据，对于网络策略要求较高的场景，可以减少对外部网络的依赖
-- 采用 remote write 协议推送数据，支持将数据推送到 Nightingale、Prometheus、VictoriaMetrics 等后端
-- 尽可能落地最佳实践，不需要采集的数据无需采集，针对可能会对时序库造成高基数的问题在采集侧做出处理
+### Agent Registration & Credential
 
-## 从采集到值班
+- 使用 Enrollment Token 完成首次注册。
+- 服务端签发独立 Agent Credential，客户端持久化凭据。
+- 区分临时服务端故障和明确的凭据拒绝，避免短暂故障导致本地凭据被误清理。
 
-Categraf 通过 Remote Write 将指标写入[夜莺](https://github.com/ccfos/nightingale)或兼容的时序后端。夜莺内置 Linux 等集成的仪表盘和告警规则，触发后可以把告警交给 Flashduty On-call，由当班人员认领，超时再按策略升级。
+### gRPC Bidirectional Streaming
 
-[用一条 CPU 告警跑通采集、触发、认领和恢复](https://n9e.io/zh/docs/notifications/flashduty?from=categraf-readme#categraf-example)。
+- 增加 gRPC 双向流客户端。
+- 默认保留原 IBEX 通信模式；通过 `use_grpc` 显式启用 gRPC。
+- 支持接收 Agent 控制消息、任务信息、配置快照及配置 ACK。
+- 支持断线重连和重连后的全量配置同步。
 
-## 更多文档
+### Remote Configuration Push
 
-- [快速开始](https://flashcat.cloud/blog/monitor-agent-categraf-introduction/)
-- [视频教程](https://mp.weixin.qq.com/s/T69kkBzToHVh31D87xsrIg)
-- [软件下载](https://github.com/flashcatcloud/categraf/releases)
+- 接收 N9E 服务端主动推送的采集配置。
+- 校验配置格式和 SHA-256 Checksum。
+- 配置文件原子落盘，维护本地 Manifest。
+- 更新运行中的插件，并对配置应用结果发送 ACK。
+- 支持禁用/删除配置的状态同步，避免旧远端配置在重启后重新启用。
 
-## 文件采集停止与轮转超时
+## 配置入口
 
-`conf/logs.toml` 中的 `file_close_timeout` 单位为秒。**不配置、配置为 `0` 或 `60`，均使用 60 秒宽限时间**；升级到包含此修复的版本后，即使沿用旧配置也会生效，不会保留下游堵塞时无限等待的行为，`0` 也不表示关闭超时。
+- 主配置：`conf/config.toml`
+- IBEX/gRPC：`[ibex]`
+- Heartbeat / Enrollment：`[heartbeat]`
+- 配置字段详见 [docs/configuration.md](docs/configuration.md)。
 
-该参数属于 `[logs]`，对日志模块下所有文件采集项生效，不属于 `[[logs.items]]`；各文件共用时长、分别计时。
+## Remote Write 兼容
 
-计时从文件采集器首次收到停止请求或进入轮转流程开始，例如扫描发现旧文件消失、采集配置移除或 Agent 停止；单纯 Kafka/HTTP 写入失败不会启动这个计时。轮转时旧文件可在宽限内继续读取，到期会取消阻塞交接和转发并清理文件句柄，未读或未交付的日志可能丢失；即使下游健康或已经恢复，积压未排空也有此风险。扫描发现与清理需要时间，不保证从文件删除起精确 60 秒关闭。
+gRPC 控制面不替代指标数据上报。原有 `[[writers]]` URL 保持原样，例如：
 
-配置位置、示例及数据取舍见 [日志采集说明](logs/README.md) 和 [配置示例](conf/logs.toml)。
-
-## 从源代码编译
-
-```shell
-# export GO111MODULE=on
-# export GOPROXY=https://goproxy.cn
-
-go build
-tar zcvf categraf.tar.gz categraf conf
+```toml
+[[writers]]
+url = "http://N9E_PUSHGW:17000/prometheus/v1/write"
+agent_auth = true
 ```
 
+请将示例地址替换为现有部署的 PushGW 地址；无需因为启用 gRPC 而修改原 Remote Write 路由。
 
-*Note: 对于mac os x 用户，请使用 gun-tar 工具打包*
-```shell
-brew install gnu-tar
-gtar zcvf categraf.tar.gz categraf conf
+## 本地身份与远端配置目录
+
+```text
+conf/.n9e-agent/identity.json
+conf/.n9e-remote/manifest.json
+conf/input.<plugin>/n9e-remote-<checksum>.<ext>
 ```
 
-*否则会出现以下报错：*
+## Documentation
 
-```F! failed to init config: failed to load configs of dir: ./conf err:toml: line 1: files cannot contain NULL bytes; probably using UTF-16; TOML files must be UTF-8```
+- [客户端配置说明](docs/configuration.md)
+- [gRPC 双向流与配置主动下发](docs/grpc-and-config-push.md)
+- [机器身份与凭据](docs/machine-identity.md)
 
+## Upstream
 
-
-## 运行
-
-```shell
-# test mode: just print metrics to stdout
-./categraf --test
-
-# test system and mem plugins
-./categraf --test --inputs system:mem
-
-# print usage message
-./categraf --help
-
-# run
-./categraf
-
-# run with specified config directory
-./categraf --configs /path/to/conf-directory
-
-# only enable system and mem plugins
-./categraf --inputs system:mem
-
-# use nohup to start categraf
-nohup ./categraf &> stdout.log &
-```
-
-
-## 部署在K8s
-
-Categraf 可以以 daemonset, deployment 或者 sidecar 的形式运行在K8s中。
-
-edit k8s/daemonset.yaml, replace NSERVER_SERVICE_WITH_PORT with service ip:port of nserver in your cluster, replace CATEGRAF_NAMESPACE with namespace value, then run:
-
-```shell
-kubectl apply -n monitoring -f k8s/daemonset.yaml # collect metrics, metrics/cadvisor of node
-kubectl apply -n monitoring -f k8s/sidecar.yaml # collect service metrics
-kubectl apply -n monitoring -f k8s/deployment.yaml #collect apiserver coredns etc
-```
-Notice: k8s/sidecar.yaml is a demo, replace mock with your own image of service.
-
-## 使用Categraf无缝代替Prometheus抓取数据
-see detail [here](https://github.com/flashcatcloud/categraf/blob/main/prometheus/README.md)
-
-## 插件
-
-plugin list and document: [https://github.com/flashcatcloud/categraf/tree/main/inputs](https://github.com/flashcatcloud/categraf/tree/main/inputs) 
-
-
-## 致谢
-
-Categraf is developed on the basis of Telegraf, Exporters and the OpenTelemetry. Thanks to the great open source community.
+https://github.com/n9e/categraf
