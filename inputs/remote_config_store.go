@@ -25,8 +25,9 @@ const (
 var remoteInputNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 type remoteConfigFile struct {
-	File   string           `json:"file"`
-	Format cfg.ConfigFormat `json:"format"`
+	File          string           `json:"file"`
+	Format        cfg.ConfigFormat `json:"format"`
+	ContentSHA256 string           `json:"content_sha256,omitempty"`
 }
 
 type remoteConfigManifest struct {
@@ -116,7 +117,161 @@ func remoteManagedInputNames(configDir string) (map[string]struct{}, error) {
 	for _, name := range manifest.DisabledInputs {
 		managed[name] = struct{}{}
 	}
+
+	// The manifest is metadata, not the only indication that a directory is
+	// remotely managed. If it was accidentally removed while remote files
+	// remain, keep those files out of LocalProvider until the next full sync
+	// reconstructs the manifest. This avoids loading the same plugin twice.
+	orphaned, err := discoverRemoteConfigInputs(configDir)
+	if err != nil {
+		return nil, err
+	}
+	for name := range orphaned {
+		managed[name] = struct{}{}
+	}
 	return managed, nil
+}
+
+// discoverRemoteConfigInputs finds plugin directories containing reserved
+// N9E-managed files. It is deliberately read-only and is used as a recovery
+// guard when manifest.json has been deleted or lost.
+func discoverRemoteConfigInputs(configDir string) (map[string]struct{}, error) {
+	managed := make(map[string]struct{})
+	dirs, err := os.ReadDir(configDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return managed, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list config directory %s: %w", configDir, err)
+	}
+	for _, dir := range dirs {
+		if !dir.IsDir() || !strings.HasPrefix(dir.Name(), inputFilePrefix) {
+			continue
+		}
+		name := strings.TrimPrefix(dir.Name(), inputFilePrefix)
+		if !validRemoteInputName(name) {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(configDir, dir.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list remote input directory %s: %w", dir.Name(), err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasPrefix(entry.Name(), remoteConfigFilePrefix) {
+				managed[name] = struct{}{}
+				break
+			}
+		}
+	}
+	return managed, nil
+}
+
+// remoteConfigSnapshotIntact verifies the persisted snapshot against both its
+// manifest and the in-memory snapshot. The version alone is not sufficient:
+// local files may be deleted or modified without changing the remote version.
+func remoteConfigSnapshotIntact(configDir, version string, configs map[string]map[string]*cfg.ConfigWithFormat) (bool, error) {
+	manifestPath := remoteManifestPath(configDir)
+	_, statErr := os.Stat(manifestPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if version != "" || remoteConfigCount(configs) != 0 {
+			return false, nil
+		}
+		orphaned, err := discoverRemoteConfigInputs(configDir)
+		if err != nil {
+			return false, err
+		}
+		return len(orphaned) == 0, nil
+	}
+	if statErr != nil {
+		return false, fmt.Errorf("stat remote config manifest: %w", statErr)
+	}
+
+	manifest, err := readRemoteConfigManifest(configDir)
+	if err != nil {
+		return false, err
+	}
+	if manifest.Version != version {
+		return false, nil
+	}
+	if remoteConfigCount(configs) != remoteManifestConfigCount(manifest) {
+		return false, nil
+	}
+
+	for inputName, entries := range manifest.Configs {
+		current := configs[inputName]
+		if len(current) != len(entries) {
+			return false, nil
+		}
+		for checksum, entry := range entries {
+			if filepath.Base(entry.File) != entry.File || !strings.HasPrefix(entry.File, remoteConfigFilePrefix) {
+				return false, nil
+			}
+			expectedName, err := remoteConfigFilename(checksum, entry.Format)
+			if err != nil || entry.File != expectedName {
+				return false, nil
+			}
+			remoteConfig := current[checksum]
+			if remoteConfig == nil || remoteConfig.Format != entry.Format {
+				return false, nil
+			}
+			configPath := filepath.Join(configDir, inputFilePrefix+inputName, entry.File)
+			data, err := os.ReadFile(configPath)
+			if err != nil {
+				// A cache read failure must trigger authoritative re-download.
+				// Do not fail Provider startup because the remote snapshot can
+				// recreate the file once the directory becomes writable.
+				log.Printf("W! N9E remote config cache integrity check failed for %s: %v", configPath, err)
+				return false, nil
+			}
+			if entry.ContentSHA256 == "" || sha256Hex(data) != entry.ContentSHA256 {
+				// Manifests written by pre-recovery builds did not keep an
+				// independent content digest. Force one full sync to upgrade them.
+				return false, nil
+			}
+			if string(data) != remoteConfig.Config || !remoteConfigChecksumMatches(checksum, entry.Format, string(data)) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func remoteConfigCount(configs map[string]map[string]*cfg.ConfigWithFormat) int {
+	count := 0
+	for _, entries := range configs {
+		count += len(entries)
+	}
+	return count
+}
+
+func remoteManifestConfigCount(manifest *remoteConfigManifest) int {
+	count := 0
+	for _, entries := range manifest.Configs {
+		count += len(entries)
+	}
+	return count
+}
+
+// remoteConfigChecksumMatches validates the SHA-256 content identity used by
+// the bundled N9E HTTP and gRPC config endpoints. Non-SHA256 legacy checksum
+// values remain accepted for compatibility with older/custom HTTP providers.
+func remoteConfigChecksumMatches(checksum string, format cfg.ConfigFormat, content string) bool {
+	if len(checksum) != sha256.Size*2 {
+		return true
+	}
+	if _, err := hex.DecodeString(checksum); err != nil {
+		return true
+	}
+	sum := sha256.Sum256([]byte(string(format) + "\x00" + content))
+	return strings.EqualFold(hex.EncodeToString(sum[:]), checksum)
 }
 
 // loadPersistedRemoteConfigs restores the last known remote configuration.
@@ -147,7 +302,18 @@ func loadPersistedRemoteConfigs(configDir string) (*remoteConfigManifest, map[st
 			configPath := filepath.Join(configDir, inputFilePrefix+inputName, entry.File)
 			data, err := os.ReadFile(configPath)
 			if err != nil {
-				return nil, nil, fmt.Errorf("read persisted remote config %s: %w", configPath, err)
+				// Every cache-file read failure is treated as a cache miss, not as
+				// a fatal Provider initialization error. This includes ENOENT when
+				// the file/plugin directory was removed and ENOTDIR when a path
+				// component was replaced or damaged. The manifest is retained so
+				// managed/disabled tombstones survive; the integrity check below
+				// invalidates the local version and requests a full N9E snapshot.
+				log.Printf("W! N9E remote config cache cannot be read: %s: %v; skipping local cache and requesting full synchronization", configPath, err)
+				continue
+			}
+			if (entry.ContentSHA256 != "" && sha256Hex(data) != entry.ContentSHA256) || !remoteConfigChecksumMatches(checksum, entry.Format, string(data)) {
+				log.Printf("W! N9E remote config cache checksum mismatch: %s; requesting full synchronization", configPath)
+				continue
 			}
 			c := &cfg.ConfigWithFormat{Config: string(data), Format: entry.Format}
 			c.SetCheckSum(checksum)
@@ -236,7 +402,10 @@ func persistRemoteConfigSnapshotWithDisabled(configDir, version string, configs 
 			if err := writeRemoteConfigFile(configPath, []byte(remoteConfig.Config)); err != nil {
 				return fmt.Errorf("write remote config %s: %w", configPath, err)
 			}
-			next.Configs[inputName][checksum] = remoteConfigFile{File: filename, Format: remoteConfig.Format}
+			next.Configs[inputName][checksum] = remoteConfigFile{
+				File: filename, Format: remoteConfig.Format,
+				ContentSHA256: sha256Hex([]byte(remoteConfig.Config)),
+			}
 			keepFiles[inputName][filename] = struct{}{}
 		}
 	}
@@ -313,8 +482,10 @@ func writeRemoteConfigFile(filename string, data []byte) error {
 		if string(existing) == string(data) {
 			return nil
 		}
-		// A checksum-derived filename must never map to different content.
-		return fmt.Errorf("checksum filename collision or changed content: %s", filename)
+		// The remote snapshot is authoritative. A locally edited or damaged
+		// file with the same checksum-derived name must be repaired atomically,
+		// not treated as a permanent checksum collision.
+		log.Printf("W! repairing modified N9E remote config cache file %s", filename)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

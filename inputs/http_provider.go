@@ -42,6 +42,16 @@ type (
 		configMap map[string]map[string]*cfg.ConfigWithFormat
 		version   string
 
+		// forceFullSync is set whenever the local persisted snapshot is missing
+		// or differs from the in-memory snapshot. The next HTTP request omits
+		// the version so N9E returns a complete authoritative snapshot.
+		forceFullSync bool
+
+		// gRPC heartbeat integrity checks are throttled to avoid reading every
+		// remote config file on every heartbeat.
+		cacheIntegrityOK   bool
+		lastIntegrityCheck time.Time
+
 		cache    *innerCache
 		add      *innerCache
 		del      *innerCache
@@ -117,11 +127,15 @@ func (ic *innerCache) len() int {
 }
 
 type httpProviderResponse struct {
-	// version is signature/md5 of current Config, server side should deal with the Version calculate
+	// version is signature of the current effective config set.
 	Version string `json:"version"`
 
-	// ConfigMap (InputName -> Config), if version is identical, server side can set Config to nil
+	// ConfigMap (InputName -> Config), if version is identical, server side can set Config to nil.
 	Configs map[string]map[string]*cfg.ConfigWithFormat `json:"configs"`
+
+	// DisabledPlugins carries authoritative tombstones for plugins disabled
+	// before this Agent's first sync or while its local cache was lost.
+	DisabledPlugins []string `json:"disabled_plugins,omitempty"`
 }
 
 func (hrp *HTTPProvider) Name() string {
@@ -163,6 +177,17 @@ func newHTTPProvider(c *config.ConfigType, op InputOperation) (*HTTPProvider, er
 	}
 	provider.configMap = persisted
 	provider.version = manifest.Version
+	healthy, integrityErr := remoteConfigSnapshotIntact(provider.ConfigDir, provider.version, provider.configMap)
+	provider.forceFullSync = integrityErr != nil || !healthy
+	if provider.forceFullSync {
+		// Do not advertise a manifest version when one or more of its local
+		// files could not be restored. The HTTP request below will omit this
+		// version and demand a full snapshot, including for an unchanged N9E
+		// version. The manifest remains on disk to preserve managed tombstones.
+		manifestVersion := provider.version
+		provider.version = ""
+		log.Printf("W! http provider: persisted remote config cache is incomplete; local version invalidated (manifest_version=%s); next request will force a full sync (err=%v)", manifestVersion, integrityErr)
+	}
 	provider.cache = newInnerCache()
 	for inputName, entries := range persisted {
 		for _, remoteConfig := range entries {
@@ -225,7 +250,11 @@ func (hrp *HTTPProvider) doReq() (*httpProviderResponse, error) {
 		q.Add(k, v)
 	}
 	q.Add("timestamp", fmt.Sprint(time.Now().Unix()))
-	q.Add("version", hrp.version)
+	requestVersion := hrp.version
+	if hrp.forceFullSync {
+		requestVersion = ""
+	}
+	q.Add("version", requestVersion)
 	q.Add("agent_hostname", config.Config.GetHostname())
 	req.URL.RawQuery = q.Encode()
 
@@ -285,19 +314,32 @@ func (hrp *HTTPProvider) LoadConfig() (bool, error) {
 
 	log.Println("I! http provider: start reload config from remote:", hrp.RemoteUrl)
 
+	// Check the disk snapshot before sending its version. A version match is
+	// only a valid optimization when every manifest-referenced file still
+	// exists and matches the in-memory authoritative snapshot.
+	healthy, integrityErr := remoteConfigSnapshotIntact(hrp.ConfigDir, hrp.version, hrp.configMap)
+	if integrityErr != nil || !healthy {
+		hrp.forceFullSync = true
+		log.Printf("W! http provider: remote config cache is incomplete; forcing full sync (err=%v)", integrityErr)
+	}
+
 	confResp, err := hrp.doReq()
 	if err != nil {
 		log.Printf("W! http provider: request remote err: [%+v]", err)
 		return false, err
 	}
 
-	// An unchanged/empty version means the server intentionally omitted the
-	// snapshot. Keep the last persisted configuration untouched.
-	if confResp.Version == hrp.version || confResp.Version == "" {
+	// An unchanged version is safe to skip only when the local disk cache is
+	// intact. When forceFullSync is set, the same remote version still needs
+	// to be persisted again to recreate deleted or modified files.
+	if confResp.Version == "" {
+		return false, fmt.Errorf("http provider: remote response has an empty config version")
+	}
+	if confResp.Version == hrp.version && !hrp.forceFullSync {
 		return false, nil
 	}
 	if confResp.Configs == nil {
-		return false, fmt.Errorf("http provider: remote version changed to %q but response has no configs map", confResp.Version)
+		return false, fmt.Errorf("http provider: remote version %q returned no configs map; full snapshot required", confResp.Version)
 	}
 	log.Printf("I! remote version:%s, current version:%s", confResp.Version, hrp.version)
 
@@ -311,7 +353,7 @@ func (hrp *HTTPProvider) LoadConfig() (bool, error) {
 
 	// Persist first. If disk write fails, do not update the in-memory version
 	// or deregister the currently running inputs; the next poll will retry.
-	if err := persistRemoteConfigSnapshot(hrp.ConfigDir, confResp.Version, confResp.Configs); err != nil {
+	if err := persistRemoteConfigSnapshotWithDisabled(hrp.ConfigDir, confResp.Version, confResp.Configs, confResp.DisabledPlugins); err != nil {
 		return false, fmt.Errorf("http provider: persist remote config snapshot: %w", err)
 	}
 	configCount := 0
@@ -326,7 +368,20 @@ func (hrp *HTTPProvider) LoadConfig() (bool, error) {
 	hrp.Lock()
 	hrp.configMap = confResp.Configs
 	hrp.version = confResp.Version
+	hrp.forceFullSync = false
 	hrp.Unlock()
+
+	// A plugin may already be disabled before this Agent's first HTTP sync,
+	// in which case there is no previous remote cache entry to produce a diff.
+	// Explicitly stop any local instance for server-provided tombstones.
+	if hrp.op != nil {
+		for _, plugin := range confResp.DisabledPlugins {
+			plugin = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(plugin), inputFilePrefix))
+			if validRemoteInputName(plugin) {
+				hrp.op.DeregisterInput(FormatInputName("local", plugin), "")
+			}
+		}
+	}
 
 	return changed, nil
 }

@@ -373,7 +373,7 @@ func (ins *Instance) manageProcess(ctx context.Context) {
 			}
 
 			if err := cmd.Start(); err != nil {
-				log.Printf("E! failed to start huatuo: %v", err)
+				log.Printf("E! failed to start huatuo: %v %s", err, cmd.String())
 				select {
 				case <-ctx.Done():
 					return
@@ -403,7 +403,7 @@ func (ins *Instance) manageProcess(ctx context.Context) {
 				}
 				return
 			case err := <-done:
-				log.Printf("I! huatuo process exited: %v", err)
+				log.Printf("I! huatuo process exited: %v %v", err, cmd.String())
 			}
 
 			// Allow quick restart unless context cancelled

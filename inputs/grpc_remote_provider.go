@@ -9,6 +9,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"flashcat.cloud/categraf/config"
 	"flashcat.cloud/categraf/pkg/cfg"
@@ -25,6 +26,8 @@ type GRPCRemoteConfig struct {
 var grpcProviderMu sync.RWMutex
 var grpcProvider *HTTPProvider
 
+const grpcRemoteConfigIntegrityCheckInterval = 5 * time.Second
+
 func newGRPCProvider(c *config.ConfigType, op InputOperation) (*HTTPProvider, error) {
 	provider := &HTTPProvider{
 		ConfigDir:    c.ConfigDir,
@@ -39,7 +42,19 @@ func newGRPCProvider(c *config.ConfigType, op InputOperation) (*HTTPProvider, er
 		return nil, fmt.Errorf("load persisted gRPC remote configs: %w", err)
 	}
 	provider.configMap = persisted
-	provider.version = manifest.Version
+	// The manifest version is trusted only when every referenced cache file
+	// has been restored and verified. Keep the manifest on disk (it carries
+	// managed/disabled tombstones), but clear the in-memory version when the
+	// snapshot is incomplete so the next heartbeat can never advertise a
+	// version that the local cache cannot actually serve.
+	manifestVersion := manifest.Version
+	provider.version = manifestVersion
+	provider.cacheIntegrityOK, err = remoteConfigSnapshotIntact(provider.ConfigDir, provider.version, provider.configMap)
+	provider.lastIntegrityCheck = time.Now()
+	if err != nil || !provider.cacheIntegrityOK {
+		provider.version = ""
+		log.Printf("W! gRPC remote config provider: persisted cache is incomplete; local version invalidated (manifest_version=%s); requesting full sync (err=%v)", manifestVersion, err)
+	}
 	for inputName, entries := range persisted {
 		for _, remoteConfig := range entries {
 			provider.cache.put(inputName, *remoteConfig)
@@ -48,18 +63,39 @@ func newGRPCProvider(c *config.ConfigType, op InputOperation) (*HTTPProvider, er
 	grpcProviderMu.Lock()
 	grpcProvider = provider
 	grpcProviderMu.Unlock()
-	log.Printf("I! gRPC remote config provider restored version=%s managed_plugins=%d", provider.version, len(manifest.ManagedInputs)+len(manifest.DisabledInputs))
+	log.Printf("I! gRPC remote config provider initialized manifest_version=%s active_version=%s managed_plugins=%d", manifestVersion, provider.version, len(manifest.ManagedInputs)+len(manifest.DisabledInputs))
 	return provider, nil
 }
 
-// CurrentGRPCRemoteVersion is included in heartbeat messages for observability
-// and server-side reconciliation. The stream server currently sends full
-// snapshots when it detects a version change or an explicit invalidation.
+// CurrentGRPCRemoteVersion is included in heartbeat messages for server-side
+// reconciliation. An empty version explicitly asks N9E to resend the complete
+// snapshot when the local persisted cache is missing or damaged.
 func CurrentGRPCRemoteVersion() string {
 	grpcProviderMu.RLock()
 	provider := grpcProvider
 	grpcProviderMu.RUnlock()
 	if provider == nil {
+		return ""
+	}
+
+	provider.reloadMu.Lock()
+	defer provider.reloadMu.Unlock()
+	if time.Since(provider.lastIntegrityCheck) >= grpcRemoteConfigIntegrityCheckInterval {
+		provider.RLock()
+		version := provider.version
+		configs := provider.configMap
+		provider.RUnlock()
+		healthy, err := remoteConfigSnapshotIntact(provider.ConfigDir, version, configs)
+		provider.cacheIntegrityOK = err == nil && healthy
+		provider.lastIntegrityCheck = time.Now()
+		if err != nil {
+			log.Printf("W! gRPC remote config integrity check failed: %v", err)
+		} else if !healthy {
+			log.Printf("W! gRPC remote config cache is incomplete; requesting full snapshot")
+		}
+	}
+
+	if !provider.cacheIntegrityOK {
 		return ""
 	}
 	provider.RLock()
@@ -120,9 +156,16 @@ func ApplyGRPCRemoteSnapshot(version string, configs []GRPCRemoteConfig, disable
 	defer provider.reloadMu.Unlock()
 	provider.RLock()
 	oldVersion := provider.version
+	currentConfigs := provider.configMap
 	provider.RUnlock()
-	if oldVersion == version {
+	cacheHealthy, integrityErr := remoteConfigSnapshotIntact(provider.ConfigDir, oldVersion, currentConfigs)
+	if oldVersion == version && integrityErr == nil && cacheHealthy {
+		provider.cacheIntegrityOK = true
+		provider.lastIntegrityCheck = time.Now()
 		return nil
+	}
+	if oldVersion == version {
+		log.Printf("W! gRPC remote config version %s is unchanged but local cache is incomplete; rebuilding files (err=%v)", version, integrityErr)
 	}
 	var disabled []string
 	if len(disabledPlugins) > 0 {
@@ -136,6 +179,8 @@ func ApplyGRPCRemoteSnapshot(version string, configs []GRPCRemoteConfig, disable
 	provider.Lock()
 	provider.configMap = snapshot
 	provider.version = version
+	provider.cacheIntegrityOK = true
+	provider.lastIntegrityCheck = time.Now()
 	provider.Unlock()
 	if changed {
 		provider.applyDiff()
